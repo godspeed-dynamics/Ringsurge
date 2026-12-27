@@ -1,5 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
 mod gfx;
+#[cfg_attr(windows, path = "os_windows.rs")]
+#[cfg_attr(not(windows), path = "os_linux.rs")]
+mod os;
 mod rng;
 mod settings;
 mod sim;
@@ -10,7 +14,7 @@ use eframe::{egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Key
 use gfx::{Gfx, Scene};
 use settings::{Ear, Hub, Link, PALETTES, Settings};
 use sim::{Camera, Sim};
-use std::{collections::BTreeMap, path::PathBuf, process::Command, sync::{Arc, Mutex, atomic::{AtomicI32, Ordering}}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicI32, Ordering}}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const ICON: &[u8] = include_bytes!("../assets/ringsurge.png");
 const RED: Color32 = Color32::from_rgb(245, 61, 73);
@@ -18,7 +22,7 @@ const PALE: Color32 = Color32::from_rgb(212, 200, 196);
 const GROUPS: [&str; 9] = ["Splash", "Spectrum", "Rings", "Camera", "Glitch", "Skull", "Trails and mirrors", "Screen", "Sound"];
 
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("ringsurge")
+    dirs::config_dir().unwrap_or_else(|| ".".into()).join("ringsurge")
 }
 fn write(path: PathBuf, text: &str) -> Result<(), String> {
     if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())? }
@@ -33,11 +37,8 @@ static ZONE: AtomicI32 = AtomicI32::new(0);
 fn watch_world() -> Arc<Mutex<World>> {
     let w = Arc::new(Mutex::new(World::default())); let mine = w.clone();
     thread::spawn(move || for n in 0u32.. {
-        if n % 300 == 0 && let Ok(o) = Command::new("date").arg("+%z").output() {
-            let z: i32 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0); ZONE.store((z / 100 * 60 + z % 100) * 60, Ordering::Relaxed);
-        }
-        let out = Command::new("playerctl").args(["-a", "metadata", "--format", "{{status}}\t{{title}}\t{{artist}}"]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-        let song = out.lines().find_map(|l| { let mut p = l.split('\t'); (p.next()? == "Playing").then_some(())?; let t = p.next()?.trim(); (!t.is_empty()).then(|| (t.to_string(), p.next().unwrap_or("").trim().to_string())) });
+        if n % 300 == 0 { ZONE.store(os::zone(), Ordering::Relaxed) }
+        let song = os::song();
         mine.lock().unwrap().song = song;
         thread::sleep(Duration::from_secs(1));
     });
@@ -72,7 +73,7 @@ impl App {
         let stage = Stage { gfx, sim: Sim::new(rng::Rng::new()), scene: None, words: None, hub: None, shot: None, note: None };
         let mark = gfx::decode(ICON).ok().map(|p| cc.egui_ctx.load_texture("mark", egui::ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba), egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }));
         Self {
-            mark, kept: read(config_dir().join("session.json")).unwrap_or_default(), kept_at: Instant::now(), s, name, own, new_name: String::new(), stage: Arc::new(Mutex::new(stage)), ear: audio::start(o.source), world: watch_world(), devices: audio::devices(),
+            mark, kept: read(config_dir().join("session.json")).unwrap_or_default(), kept_at: Instant::now(), s, name, own, new_name: String::new(), stage: Arc::new(Mutex::new(stage)), ear: audio::start(o.source), world: watch_world(), devices: os::devices(),
             panel: !o.hide && o.sheet.is_none(), full: false, find: String::new(), last: Instant::now(), moved: Instant::now(), fps: 60.0, scale: 1.0, note: String::new(), note_at: Instant::now(),
             song: None, hub_was: None, picked: Arc::default(), slot: -1, px: [1280.0, 720.0], bars: None, undo: vec![], sheet: o.sheet.map(|dir| Sheet { dir, at: 0, since: 0.0 }),
         }
@@ -88,7 +89,7 @@ impl App {
     }
     fn tell_time(&self) { let m = (day_secs() / 60.0) as u32; let h = m / 60; self.letters(|w, t| words::clock(w, t, &format!("{}:{:02}", (h + 11) % 12 + 1, m % 60), if h < 12 { "AM" } else { "PM" }), 60) }
     fn picture(&mut self) {
-        let dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures/ringsurge"); let _ = std::fs::create_dir_all(&dir);
+        let dir = dirs::picture_dir().or_else(|| dirs::home_dir().map(|h| h.join("Pictures"))).unwrap_or_default().join("ringsurge"); let _ = std::fs::create_dir_all(&dir);
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()); self.stage.lock().unwrap().shot = Some(dir.join(format!("ringsurge-{n}.png")));
     }
     /// Remembers the look for next time.
@@ -292,7 +293,7 @@ impl App {
                     for (id, n) in &self.devices { ui.selectable_value(&mut g.source, Source::Device(id.clone()), n); }
                 });
                 ui.weak(g.status.clone()); drop(g);
-                if ui.button("Look for devices again").clicked() { self.devices = audio::devices() }
+                if ui.button("Look for devices again").clicked() { self.devices = os::devices() }
             }
             _ => {}
         }
@@ -344,7 +345,7 @@ impl App {
         if ui.button("Put the shaders in a folder and open it").clicked() {
             let d = gfx::shader_dir(); let mut bad = None;
             for (n, t) in gfx::SHADERS { if !d.join(n).exists() && let Err(e) = write(d.join(n), t) { bad = Some(e) } }
-            self.say(bad.unwrap_or(format!("Shaders are in {}", d.display()))); let _ = Command::new("xdg-open").arg(d).spawn();
+            self.say(bad.unwrap_or(format!("Shaders are in {}", d.display()))); os::open_folder(&d);
         }
     }
 }
@@ -396,22 +397,44 @@ struct Options { source: Source, preset: Option<String>, sheet: Option<PathBuf>,
 const HELP: &str = "ringsurge: music visualiser made from the ring clock wallpaper
   --preset NAME   start with this look       --list      names of all looks
   --demo          built-in silent loop       --hide      start without the panel
+  --listen SECS   print what is heard       --version
   --full          start in full screen       --sheet DIR save a picture of every built-in look, then quit
 Keys: Tab panel, F full screen, Space hit, S skull, G glitch, T time, R dice, Z back, P picture, 1-0 presets";
 
-fn main() -> eframe::Result {
+/// `--listen`: is there sound, and what is in it? For finding faults without a window.
+fn listen(source: Source, secs: u32) {
+    for (_, n) in os::devices() { println!("device: {n}") }
+    let ear = audio::start(source); let (mut hits, mut loud) = ([0; 3], 0.0f32);
+    for _ in 0..secs {
+        thread::sleep(Duration::from_secs(1)); let mut g = ear.lock().unwrap();
+        for h in g.hits.drain(..) { hits[match h { audio::Hit::Bass { .. } => 0, audio::Hit::Mid => 1, audio::Hit::High => 2 }] += 1 }
+        let top = g.bars.map(|b| (0..b.len()).max_by(|x, y| b[*x].total_cmp(&b[*y])).map_or((0, 0.0), |i| (i, b[i]))); if let Some((_, v)) = top { loud = loud.max(v) }
+        println!("{}: {}", g.status, top.map_or("silence".into(), |(i, v)| format!("loudest in band {i} ({v:.2})")));
+    }
+    println!("bass {} mids {} highs {} loudest {loud:.2} song {:?}", hits[0], hits[1], hits[2], os::song());
+}
+
+fn main() {
+    os::use_console();
     let mut o = Options { source: Source::Speakers, preset: None, sheet: None, hide: false, full: false }; let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
             "--demo" => o.source = Source::Demo, "--hide" => o.hide = true, "--full" => o.full = true, "--preset" => o.preset = a.next(),
             "--sheet" => { o.sheet = a.next().map(PathBuf::from); if let Some(d) = &o.sheet { let _ = std::fs::create_dir_all(d); } }
-            "--list" => { for (n, _) in settings::built_in() { println!("{n}") } return Ok(()) }
-            "--help" | "-h" => { println!("{HELP}"); return Ok(()) }
+            "--list" => { for (n, _) in settings::built_in() { println!("{n}") } return }
+            "--help" | "-h" => { println!("{HELP}"); return }
+            "--version" | "-V" => { println!("ringsurge {}", env!("CARGO_PKG_VERSION")); return }
+            "--listen" => return listen(o.source, a.next().and_then(|n| n.parse().ok()).unwrap_or(5)),
             _ => { eprintln!("unknown option {x}\n{HELP}"); std::process::exit(2) }
         }
     }
     let view = egui::ViewportBuilder::default().with_title("Ringsurge").with_app_id("ringsurge").with_inner_size([1600.0, 900.0]).with_min_inner_size([480.0, 320.0]).with_fullscreen(o.full);
     let view = match gfx::decode(ICON) { Ok(p) => view.with_icon(egui::IconData { width: p.w as u32, height: p.h as u32, rgba: p.rgba }), Err(_) => view };
     let full = o.full;
-    eframe::run_native("ringsurge", eframe::NativeOptions { viewport: view, ..Default::default() }, Box::new(move |cc| { let mut a = App::new(cc, o); a.full = full; Ok(Box::new(a)) }))
+    let end = eframe::run_native("ringsurge", eframe::NativeOptions { viewport: view, ..Default::default() }, Box::new(move |cc| { let mut a = App::new(cc, o); a.full = full; Ok(Box::new(a)) }));
+    if let Err(e) = end {
+        eprintln!("{e}");
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Ringsurge").set_description(format!("Ringsurge cannot start: {e}\n\nIt needs a graphics driver with OpenGL 3.3.")).show();
+        std::process::exit(1);
+    }
 }

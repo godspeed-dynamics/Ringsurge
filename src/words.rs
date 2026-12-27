@@ -68,13 +68,17 @@ impl Picture {
         [w * radius / far, h * radius / far]
     }
 }
-/// A picture file for the hub: PNG, JPEG, WebP, GIF, BMP, or SVG by way of rsvg-convert. `round`: cut to a circle.
+/// SVG to PNG, 1024 pixels on the long side.
+fn drawing(svg: &[u8]) -> Result<Vec<u8>, String> {
+    use resvg::{tiny_skia::{Pixmap, Transform}, usvg};
+    let t = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default()).map_err(|e| e.to_string())?; let (w, h) = (t.size().width(), t.size().height()); let k = 1024.0 / w.max(h);
+    let mut p = Pixmap::new(((w * k) as u32).max(1), ((h * k) as u32).max(1)).ok_or("odd size")?; resvg::render(&t, Transform::from_scale(k, k), &mut p.as_mut()); p.encode_png().map_err(|e| e.to_string())
+}
+/// A picture file for the hub: PNG, JPEG, WebP, GIF, BMP, or SVG. `round`: cut to a circle.
 pub fn file(path: &str, round: bool) -> Result<Picture, String> {
     let path = path.trim().trim_start_matches("file://"); let bad = |e: String| format!("Cannot use {path}: {e}");
-    let bytes = if path.to_lowercase().ends_with(".svg") {
-        let o = std::process::Command::new("rsvg-convert").args(["-w", "1024", "-h", "1024", "-a", "-f", "png", "--"]).arg(path).output().map_err(|e| bad(format!("rsvg-convert: {e}")))?;
-        if !o.status.success() { return Err(bad(String::from_utf8_lossy(&o.stderr).trim().into())) } o.stdout
-    } else { std::fs::read(path).map_err(|e| bad(e.to_string()))? };
+    let bytes = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let bytes = if path.to_lowercase().ends_with(".svg") { drawing(&bytes).map_err(bad)? } else { bytes };
     let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| bad(e.to_string()))?;
     let mut limits = image::Limits::default(); limits.max_image_width = Some(16384); limits.max_image_height = Some(16384); r.limits(limits);
     let mut i = r.decode().map_err(|e| bad(e.to_string()))?;
@@ -108,6 +112,7 @@ mod tests {
     fn pictures_from_files() {
         let dir = env!("CARGO_MANIFEST_DIR"); let p = file(&format!("{dir}/assets/skull.png"), true).unwrap(); assert!(p.w == p.h && p.w <= 1024 && p.rgba[3] == 0);
         let [w, h] = p.fit(90.0); assert!((w - 180.0).abs() < 2.0 && w == h);
+        let v = file(&format!("{dir}/art/mark.svg"), false).unwrap(); assert!(v.w == 1024 && v.rgba.chunks(4).any(|c| c[3] > 200 && c[0] > 200));
         assert!(file("/no/such.png", false).is_err()); assert!(file(&format!("{dir}/Cargo.toml"), false).is_err());
         assert!(Picture { w: 4, h: 4, rgba: vec![0; 64] }.fit(90.0)[0].is_finite());
     }

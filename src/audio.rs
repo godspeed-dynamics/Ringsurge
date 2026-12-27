@@ -1,8 +1,9 @@
-//! Sound in, spectrum and hits out. `parec` records what the speakers play; 60 times a second that becomes 48 bands (35 Hz - 14 kHz)
+//! Sound in, spectrum and hits out. 60 times a second what the speakers play becomes 48 bands (35 Hz - 14 kHz)
 //! and a list of hits. Bands 0-10 are bass, 11-33 mids, 34-47 highs, as in the wallpaper.
+use crate::os;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use std::{
-    collections::VecDeque, io::Read, process::{Child, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc}, thread, time::{Duration, Instant},
+    collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc}, thread, time::{Duration, Instant},
 };
 
 pub const BANDS: usize = 48;
@@ -134,53 +135,29 @@ impl Demo {
 }
 
 // ---------------------------------------------------------------- threads
-fn pactl(args: &[&str]) -> String { Command::new("pactl").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default() }
-
-/// (name for parec, name for people)
-pub fn devices() -> Vec<(String, String)> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&pactl(&["-f", "json", "list", "sources"])) else { return vec![] };
-    let text = |s: &serde_json::Value, k: &str| s[k].as_str().unwrap_or_default().to_string();
-    v.as_array().map(|a| a.iter().map(|s| (text(s, "name"), text(s, "description").replacen("Monitor of ", "Output: ", 1))).collect()).unwrap_or_default()
-}
-
 /// Keeps the right recorder running: follows the default speakers, starts again when it dies.
 fn recorder(shared: Arc<Mutex<Shared>>, send: mpsc::SyncSender<(u64, Vec<f32>)>, current: Arc<AtomicU64>) {
-    let mut child: Option<(Child, String)> = None;
-    let mut asked = Instant::now() - Duration::from_secs(9);
+    let mut now: Option<(os::Recording, String)> = None;
+    let mut asked: Option<Instant> = None;
     let (mut speakers, mut turn) = (String::new(), 0u64);
     loop {
         let source = shared.lock().unwrap().source.clone();
-        if source == Source::Speakers && asked.elapsed() > Duration::from_secs(2) { asked = Instant::now(); let s = pactl(&["get-default-sink"]); speakers = if s.is_empty() { s } else { s + ".monitor" } }
+        if source == Source::Speakers && asked.is_none_or(|a| a.elapsed() > Duration::from_secs(2)) { speakers = os::speakers(); asked = Some(Instant::now()) }
         let want = match &source { Source::Speakers => speakers.clone(), Source::Device(d) => d.clone(), Source::Demo => String::new() };
-        let dead = child.as_mut().is_some_and(|(c, _)| !matches!(c.try_wait(), Ok(None)));
-        if dead || child.as_ref().map_or(!want.is_empty(), |(_, n)| *n != want) {
-            if let Some((mut c, _)) = child.take() { let _ = c.kill(); let _ = c.wait(); }
-            turn += 1; current.store(turn, Ordering::Relaxed);
+        let ended = now.as_mut().is_some_and(|(r, _)| r.ended());
+        if ended || now.as_ref().map_or(!want.is_empty(), |(_, n)| *n != want) {
+            now = None; turn += 1; current.store(turn, Ordering::Relaxed);
             if !want.is_empty() {
-                if dead { thread::sleep(Duration::from_millis(700)) }
-                let made = Command::new("parec").args(["--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=12", "--client-name=ringsurge", "-d", &want]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-                match made {
-                    Ok(mut c) => {
-                        let (mut pipe, send, id) = (c.stdout.take().unwrap(), send.clone(), turn);
-                        thread::spawn(move || {
-                            let (mut buf, mut have) = ([0u8; 8192], 0);
-                            while let Ok(n) = pipe.read(&mut buf[have..]) {
-                                if n == 0 { break }
-                                have += n; let whole = have / 8 * 8;
-                                let f = |i: usize| f32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
-                                let mono = (0..whole / 8).map(|i| (f(i * 8) + f(i * 8 + 4)) * 0.5).collect();
-                                if send.send((id, mono)).is_err() { break }
-                                buf.copy_within(whole..have, 0); have -= whole;
-                            }
-                        });
-                        shared.lock().unwrap().status = format!("Listening to {want}");
-                        child = Some((c, want));
-                    }
-                    Err(e) => { shared.lock().unwrap().status = format!("Cannot start parec: {e}"); thread::sleep(Duration::from_secs(2)) }
+                if ended { thread::sleep(Duration::from_millis(700)) }
+                let (send, id) = (send.clone(), turn);
+                match os::record(&want, move |x| send.send((id, x)).is_ok()) {
+                    Ok(r) => { shared.lock().unwrap().status = "Listening".into(); now = Some((r, want)) }
+                    Err(e) => { shared.lock().unwrap().status = format!("No sound: {e}"); thread::sleep(Duration::from_secs(2)) }
                 }
-            } else { shared.lock().unwrap().status = if source == Source::Demo { "Playing the built-in loop (silent)".into() } else { "No speakers found".into() } }
+            }
         }
-        if Arc::strong_count(&shared) <= 2 { if let Some((mut c, _)) = child { let _ = c.kill(); let _ = c.wait(); } return }
+        if source == Source::Demo { shared.lock().unwrap().status = "Playing the built-in loop (silent)".into() } else if source == Source::Speakers && speakers.is_empty() { shared.lock().unwrap().status = "No speakers found".into() }
+        if Arc::strong_count(&shared) <= 2 { return }
         thread::sleep(Duration::from_millis(150));
     }
 }

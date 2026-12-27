@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ringsurge
+Comment=Music visualiser
+Exec=ringsurge
+Icon=ringsurge
+Categories=AudioVideo;Audio;
+StartupWMClass=ringsurge
