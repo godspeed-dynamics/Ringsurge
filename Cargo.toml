@@ -1,0 +1,18 @@
+[package]
+name = "ringsurge"
+version = "0.1.0"
+edition = "2024"
+description = "Music visualiser: the ring clock wallpaper, with its bass surge, on the bench"
+
+[dependencies]
+ab_glyph = "0.2.33"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+png = "0.18.1"
+realfft = "3.5.1"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+incremental = true
